@@ -4,34 +4,20 @@ from datetime import datetime, timedelta
 import os
 import concurrent.futures
 import random
-import string
-import requests
-import io
 
-def get_robust_ticker_list():
-    """外部サイトのブロックを回避しつつ、1000社以上の候補を確保する"""
-    # 1. 成長株・注目株のベースリスト
-    base_list = ["MNDY", "GTLB", "DOCN", "IOT", "S", "PLTR", "CELH", "DUOL", "APP", "UPST",
-                 "AFRM", "PATH", "SNOW", "RKLB", "IONQ", "SOFI", "U", "MQ", "TOST", "BILL",
-                 "DASH", "ABNB", "COIN", "HOOD", "RBLX", "TEAM", "NET", "OKTA", "DDOG", "ZS"]
-    
-    # 2. Wikipedia (User-Agent偽装で再トライ)
-    try:
-        url = "https://en.wikipedia.org/wiki/List_of_Russell_2000_companies"
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-        resp = requests.get(url, headers=headers, timeout=10)
-        tables = pd.read_html(io.StringIO(resp.text))
-        wiki_tickers = tables[2]['Ticker'].tolist()
-        base_list.extend([str(t).replace('.', '-') for t in wiki_tickers])
-    except:
-        print("Wikipedia blocked. Using dynamic generation...")
-    
-    # 3. ランダム生成で1500社分追加 (404エラーは出るが、網羅性を優先)
-    chars = string.ascii_uppercase
-    for _ in range(1500):
-        base_list.append(''.join(random.choices(chars, k=random.choice([3, 4]))))
-    
-    return list(set(base_list))
+def get_ticker_list():
+    """Nasdaq公式の銘柄一覧から、実在する普通株を取得する"""
+    base = "https://www.nasdaqtrader.com/dynamic/symdir/"
+    tickers = set()
+    for filename, column in [("nasdaqlisted.txt", "Symbol"), ("otherlisted.txt", "ACT Symbol")]:
+        df = pd.read_csv(base + filename, sep="|", dtype=str, keep_default_na=False)
+        # ETF・テスト銘柄・ワラント等を除外(末尾の作成日時の行もここで外れる)
+        df = df[(df["ETF"] == "N") & (df["Test Issue"] == "N")]
+        df = df[~df["Security Name"].str.contains(r"Warrant|\bRights?\b|\bUnits?\b|Preferred", case=False)]
+        tickers.update(s.replace(".", "-") for s in df[column] if s.replace(".", "").isalpha())
+    return sorted(tickers)
+
+errors = []
 
 def process_stock(symbol):
     """1年前の価格と比較してパフォーマンスを算出する"""
@@ -70,19 +56,28 @@ def process_stock(symbol):
             "1Yr Perf": perf_str,
             "perf_val": perf_val # 内部ソート用
         }
-    except:
+    except Exception as e:
+        errors.append(f"{symbol}: {type(e).__name__}: {e}")
         return None
 
 # --- メイン処理 ---
-all_tickers = get_robust_ticker_list()
+all_tickers = get_ticker_list()
 target_tickers = random.sample(all_tickers, min(len(all_tickers), 1000))
 
 print(f"🚀 Simulation Scan Start: {len(target_tickers)} tickers.")
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
     results = list(executor.map(process_stock, target_tickers))
 
 found_stocks = [r for r in results if r is not None]
+print(f"Found: {len(found_stocks)} / Errors: {len(errors)}")
+for message in errors[:5]:
+    print(message)
+
+# 0件なら前回の index.html を残して終了する
+if not found_stocks:
+    raise SystemExit("取得結果が0件です。上のエラー内容を確認してください。")
+
 # パフォーマンスが良い順に並び替え
 df = pd.DataFrame(found_stocks).sort_values(by="perf_val", ascending=False)
 
